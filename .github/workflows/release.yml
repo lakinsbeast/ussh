@@ -1,0 +1,152 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+
+      - name: Build Linux musl binaries
+        run: |
+          mkdir -p dist
+          cargo build --release --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/ussh dist/ussh-linux-aarch64
+          USSH_EMBED_DIR=dist cargo build --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/ussh dist/ussh-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-bins
+          path: dist/ussh-linux-*
+
+  macos:
+    needs: linux
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-bins
+          path: dist
+
+      - name: Build universal macOS client (Linux servers embedded)
+        run: |
+          mkdir -p dist
+          USSH_EMBED_DIR="$PWD/dist" cargo build --release --target aarch64-apple-darwin
+          USSH_EMBED_DIR="$PWD/dist" cargo build --release --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/ussh \
+            target/x86_64-apple-darwin/release/ussh \
+            -output dist/ussh-macos
+          chmod +x dist/ussh-macos
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-bin
+          path: dist/ussh-macos
+
+  publish:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-bins
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-bin
+          path: dist
+
+      - name: Pack tarballs + checksums
+        working-directory: dist
+        run: |
+          chmod +x ussh-macos ussh-linux-x86_64 ussh-linux-aarch64
+          tar -czf ussh-macos.tar.gz ussh-macos
+          tar -czf ussh-linux-x86_64.tar.gz ussh-linux-x86_64
+          tar -czf ussh-linux-aarch64.tar.gz ussh-linux-aarch64
+          # Homebrew expects a file named `ussh` inside the archive
+          mkdir -p stage
+          cp ussh-macos stage/ussh && tar -C stage -czf ussh-macos-brew.tar.gz ussh
+          cp ussh-linux-x86_64 stage/ussh && tar -C stage -czf ussh-linux-x86_64-brew.tar.gz ussh
+          cp ussh-linux-aarch64 stage/ussh && tar -C stage -czf ussh-linux-aarch64-brew.tar.gz ussh
+          rm -rf stage
+          sha256sum \
+            ussh-macos ussh-linux-x86_64 ussh-linux-aarch64 \
+            ussh-macos.tar.gz ussh-linux-x86_64.tar.gz ussh-linux-aarch64.tar.gz \
+            ussh-macos-brew.tar.gz ussh-linux-x86_64-brew.tar.gz ussh-linux-aarch64-brew.tar.gz \
+            > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Patch Homebrew formula checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          MAC=$(awk '/ussh-macos-brew\.tar\.gz$/{print $1}' dist/SHA256SUMS)
+          LX64=$(awk '/ussh-linux-x86_64-brew\.tar\.gz$/{print $1}' dist/SHA256SUMS)
+          LARM=$(awk '/ussh-linux-aarch64-brew\.tar\.gz$/{print $1}' dist/SHA256SUMS)
+          export VERSION MAC LX64 LARM
+          python3 <<'PY'
+          from pathlib import Path
+          import os, re
+          version = os.environ["VERSION"]
+          shas = [os.environ["MAC"], os.environ["LX64"], os.environ["LARM"]]
+          path = Path("Formula/ussh.rb")
+          text = path.read_text()
+          text = re.sub(r'version "[^"]*"', f'version "{version}"', text, count=1)
+          it = iter(shas)
+          text, n = re.subn(r'sha256 "[0-9a-fA-F]*"', lambda m: f'sha256 "{next(it)}"', text)
+          if n != 3:
+              raise SystemExit(f"expected 3 sha256 lines, got {n}")
+          path.write_text(text)
+          print(text)
+          PY
+
+      - name: Commit formula bump (best effort)
+        run: |
+          if git diff --quiet Formula/ussh.rb; then
+            echo "formula unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ussh.rb
+          git commit -m "brew: bump formula to ${GITHUB_REF_NAME}"
+          DEFAULT=$(git remote show origin | awk '/HEAD branch/{print $NF}')
+          git push origin "HEAD:refs/heads/${DEFAULT}" || echo "formula commit not pushed (ok on tag-only)"
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ussh-macos
+            dist/ussh-linux-x86_64
+            dist/ussh-linux-aarch64
+            dist/ussh-macos.tar.gz
+            dist/ussh-linux-x86_64.tar.gz
+            dist/ussh-linux-aarch64.tar.gz
+            dist/ussh-macos-brew.tar.gz
+            dist/ussh-linux-x86_64-brew.tar.gz
+            dist/ussh-linux-aarch64-brew.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true
