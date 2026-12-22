@@ -43,6 +43,7 @@ pub fn main(args: &[String]) -> i32 {
         Some("session") if args.len() >= 5 => run_session(&args[1], &args[2], &args[3], &args[4]),
         Some("list") => list(),
         Some("kill") if args.len() >= 2 => kill(&args[1]),
+        Some("rename") if args.len() >= 3 => rename(&args[1], &args[2]),
         Some("clean") => clean(args.get(1).and_then(|d| d.parse().ok()).unwrap_or(7)),
         Some("dump") if args.len() >= 2 => control(&args[1], "DUMP").map(|r| {
             let hex = r.strip_prefix("OK ").unwrap_or("");
@@ -88,11 +89,45 @@ fn control(name: &str, cmd: &str) -> Result<String, String> {
 
 // ---------------------------------------------------------------- connect
 
-/// The session a plain `ussh host` gets: `main`, or else the most recently
-/// used `main-N`, or else a new `main`. With `new` (`ussh -n`): the first
-/// free name of `main`, `main-2`, … Runs under a lock so that windows opened
-/// together don't make the same new session; the lock is held until the
-/// CONNECT, which creates it.
+const ADJ: &[&str] = &[
+    "amber", "brisk", "calm", "clear", "cool", "crisp",
+    "dark", "deep", "dry", "fair", "fast", "firm",
+    "fresh", "gold", "gray", "green", "high", "iron",
+    "keen", "kind", "late", "light", "mild", "neat",
+    "nord", "open", "pale", "pure", "quiet", "rapid",
+    "sharp", "silver", "slow", "soft", "still", "swift",
+];
+
+const NOUN: &[&str] = &[
+    "arch", "ash", "bay", "birch", "brook", "cape",
+    "cedar", "cliff", "cloud", "cove", "crane", "creek",
+    "dune", "elm", "fern", "field", "fjord", "flint",
+    "frost", "glen", "grove", "hawk", "isle", "lake",
+    "ledge", "lynx", "maple", "marsh", "mesa", "moor",
+    "oak", "owl", "peak", "pine", "pond", "port",
+    "reef", "ridge", "river", "rock", "shore", "spire",
+    "stone", "trail", "vale", "west", "wind", "wolf",
+];
+
+/// Generate a readable server-like session name (e.g. `amber-cedar`) that
+/// isn't currently taken.
+fn generate_name(taken: impl Fn(&str) -> bool) -> String {
+    for _ in 0..128 {
+        let r: [u8; 2] = crypto::random_bytes();
+        let name = format!("{}-{}", ADJ[r[0] as usize % ADJ.len()], NOUN[r[1] as usize % NOUN.len()]);
+        if !taken(&name) {
+            return name;
+        }
+    }
+    let base = format!("{}-{}", ADJ[0], NOUN[0]);
+    (2..).map(|i| format!("{base}-{i}")).find(|n| !taken(n)).unwrap()
+}
+
+/// The session a plain `@auto` gets: the most recently used live session,
+/// or else a fresh generated name. With `new`: always a fresh server-like
+/// name (e.g. `amber-cedar`). Runs under a lock so that windows opened
+/// together don't pick the same name; the lock is held until the CONNECT,
+/// which creates it.
 fn pick_session(new: bool) -> Result<(String, std::fs::File), String> {
     let lock = std::fs::File::create(run_dir()?.join(".pick.lock")).map_err(|e| e.to_string())?;
     unsafe {
@@ -102,30 +137,41 @@ fn pick_session(new: bool) -> Result<(String, std::fs::File), String> {
         .map_err(|e| e.to_string())?
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".sock").map(str::to_string))
-        .filter(|n| n == "main" || n.strip_prefix("main-").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
         .collect();
     let states: Vec<(String, String)> = names.iter().map(|n| (n.clone(), control(n, "STATE").unwrap_or_default())).collect();
     // A session on its way out frees its name (connect waits for it).
     let taken = |n: &str| states.iter().any(|(x, r)| x == n && r.starts_with("OK "));
     if !new {
-        if taken("main") {
-            return Ok(("main".to_string(), lock));
-        }
-        // Idle time; a session in use counts as just used.
-        let mut live: Vec<(u64, String)> = states
+        // Prefer the most recently used session (from INFO `used`), falling
+        // back to STATE idle time for older session processes.
+        let mut live: Vec<(u64, u64, String)> = states
             .iter()
-            .filter_map(|(n, r)| match r.as_str() {
-                "OK busy" => Some((0, n.clone())),
-                r => Some((r.strip_prefix("OK free ")?.parse().ok()?, n.clone())),
+            .filter_map(|(n, r)| {
+                let state_ms = match r.as_str() {
+                    "OK busy" => 0,
+                    s => s.strip_prefix("OK free ")?.parse().ok()?,
+                };
+                let used_s = control(n, "INFO")
+                    .ok()
+                    .and_then(|info| {
+                        let main = info.split_once(" | ").map_or(info.as_str(), |(a, _)| a);
+                        let f: Vec<&str> = main.split_whitespace().collect();
+                        f.iter()
+                            .position(|x| *x == "used")
+                            .and_then(|i| f.get(i + 1))
+                            .and_then(|v| v.strip_suffix('s'))
+                            .and_then(|d| d.parse::<u64>().ok())
+                    })
+                    .unwrap_or(state_ms / 1000);
+                Some((used_s, state_ms, n.clone()))
             })
             .collect();
         live.sort();
-        if let Some((_, n)) = live.into_iter().next() {
+        if let Some((_, _, n)) = live.into_iter().next() {
             return Ok((n, lock));
         }
     }
-    let name = if !taken("main") { "main".to_string() } else { (2..).map(|i| format!("main-{i}")).find(|n| !taken(n)).unwrap() };
-    Ok((name, lock))
+    Ok((generate_name(taken), lock))
 }
 
 fn connect(name: &str, cols: &str, rows: &str, env: &str) -> Result<(), String> {
@@ -250,37 +296,77 @@ fn spawn_session(name: &str, cols: &str, rows: &str, env: &str) -> Result<(), St
     Ok(())
 }
 
-fn list() -> Result<(), String> {
-    let mut names: Vec<String> = std::fs::read_dir(run_dir()?)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".sock").map(str::to_string))
-        .collect();
-    names.sort_by_key(|n| (n != "main", n.len(), n.clone()));
-    let ago = |ms: u64| match ms / 1000 {
+fn ago_secs(s: u64) -> String {
+    match s {
         s if s < 60 => format!("{s}s"),
         s if s < 3600 => format!("{}m", s / 60),
         s if s < 86400 => format!("{}h", s / 3600),
         s => format!("{}d", s / 86400),
-    };
+    }
+}
+
+fn parse_progress(raw: &str) -> Option<u8> {
+    raw.strip_prefix("\x1b]9;4;")
+        .and_then(|s| s.strip_suffix('\x07'))
+        .and_then(|s| {
+            let mut p = s.split(';');
+            let state = p.next()?;
+            let pct = p.next()?.parse::<u8>().ok()?;
+            (matches!(state, "1" | "2" | "4") && pct <= 100).then_some(pct)
+        })
+}
+
+fn list() -> Result<(), String> {
+    struct Entry {
+        name: String,
+        state: String,
+        size: String,
+        used_secs: Option<u64>,
+        out_secs: Option<u64>,
+        rtt: String,
+        agent: String,
+        prog: String,
+        title: String,
+    }
+    let names: Vec<String> = std::fs::read_dir(run_dir()?)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".sock").map(str::to_string))
+        .collect();
+    let mut entries = Vec::new();
     for n in names {
         match control(&n, "INFO") {
             Ok(r) => {
-                // INFO: OK COLSxROWS last-client AGE rtt RTT
-                let f: Vec<&str> = r.split_whitespace().collect();
-                let size = f.get(1).copied().unwrap_or("?");
-                let rtt = f.iter().position(|x| *x == "rtt").and_then(|i| f.get(i + 1)).copied().unwrap_or("-");
+                // INFO: OK COLSxROWS last-client AGE rtt RTT [used AGE] [out AGE] [agent STATUS] [prog N%] [ | TITLE]
+                let (main, raw_title) = r.split_once(" | ").map(|(a, b)| (a, b.trim())).unwrap_or((&r, ""));
+                let f: Vec<&str> = main.split_whitespace().collect();
+                let field = |k: &str| f.iter().position(|x| *x == k).and_then(|i| f.get(i + 1)).copied();
+                let parse_secs = |v: &str| v.strip_suffix('s').and_then(|d| d.parse::<u64>().ok());
+                let size = f.get(1).copied().unwrap_or("?").to_string();
+                let rtt = field("rtt").unwrap_or("-");
+                let used_secs = field("used").and_then(parse_secs).or_else(|| field("last-client").and_then(parse_secs));
+                let out_secs = field("out").and_then(parse_secs);
+                let agent = match field("agent") {
+                    Some("waiting") => "waiting".to_string(),
+                    Some("working") => "working".to_string(),
+                    _ => String::new(),
+                };
+                let prog = field("prog").map(|p| format!("prog {p}")).unwrap_or_default();
                 let state = match control(&n, "STATE").as_deref() {
                     Ok("OK busy") => "attached".to_string(),
                     Ok(s) if s.starts_with("ERR") => "ending".to_string(),
                     Ok(s) => match s.strip_prefix("OK free ").and_then(|v| v.parse::<u64>().ok()) {
                         Some(u64::MAX) | None => "free".to_string(),
-                        Some(ms) => format!("free {}", ago(ms)),
+                        Some(ms) => format!("free {}", ago_secs(ms / 1000)),
                     },
                     Err(_) => "?".to_string(),
                 };
-                let rtt = if state == "attached" { format!("rtt {rtt}") } else { String::new() };
-                println!("{n:<12} {state:<10} {size:<8} {rtt}");
+                let rtt = if state == "attached" && rtt != "-" { format!("rtt {rtt}") } else { String::new() };
+                let mut title: String = raw_title.chars().filter(|c| !c.is_control()).collect();
+                if title.chars().count() > 60 {
+                    title = title.chars().take(59).chain(['…']).collect();
+                }
+                entries.push(Entry { name: n, state, size, used_secs, out_secs, rtt, agent, prog, title });
             }
             Err(_) => {
                 let _ = std::fs::remove_file(sock_path(&n)?);
@@ -288,11 +374,60 @@ fn list() -> Result<(), String> {
             }
         }
     }
+    // Most recently used first; ties break by attached first, then name.
+    entries.sort_by(|a, b| {
+        a.used_secs
+            .unwrap_or(u64::MAX)
+            .cmp(&b.used_secs.unwrap_or(u64::MAX))
+            .then_with(|| (a.state != "attached").cmp(&(b.state != "attached")))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for e in entries {
+        let used = match e.used_secs {
+            Some(s) => format!("used {} ago", ago_secs(s)),
+            None => "used never".to_string(),
+        };
+        let mut extra = Vec::new();
+        if !e.agent.is_empty() {
+            extra.push(e.agent);
+        }
+        if !e.rtt.is_empty() {
+            extra.push(e.rtt);
+        }
+        if e.state != "attached" {
+            if let Some(o) = e.out_secs.filter(|&o| o < 30 && e.used_secs.is_none_or(|u| o + 5 < u)) {
+                extra.push(format!("out {}", ago_secs(o)));
+            }
+        }
+        if !e.prog.is_empty() {
+            extra.push(e.prog);
+        }
+        let extra = extra.join(" ");
+        let title = if e.title.is_empty() { String::new() } else { format!(" | {}", e.title) };
+        let line = if extra.is_empty() {
+            format!("{:<14} {:<10} {:<8} {:<12}{title}", e.name, e.state, e.size, used)
+        } else {
+            format!("{:<14} {:<10} {:<8} {:<12} {extra}{title}", e.name, e.state, e.size, used)
+        };
+        println!("{line}");
+    }
     Ok(())
 }
 
 fn kill(name: &str) -> Result<(), String> {
     control(name, "KILL").map(|r| println!("{r}"))
+}
+
+fn rename(old: &str, new: &str) -> Result<(), String> {
+    if !valid_name(new) {
+        return Err(format!("bad session name {new:?}"));
+    }
+    let reply = control(old, &format!("RENAME {new}"))?;
+    if reply.starts_with("ERR") {
+        return Err(reply);
+    }
+    println!("{reply}");
+    Ok(())
 }
 /// Ends sessions nobody has been attached to for the given number of days,
 /// and clears sockets whose process is gone. Attached sessions are never
@@ -408,6 +543,8 @@ struct Session {
     epoch: u32,
     last_client_msg: Option<Instant>,
     last_connect: Option<Instant>,
+    started_at: Instant,
+    last_event_at: Option<Instant>,
 
     version: u64,
     dirty: bool,
@@ -719,6 +856,8 @@ fn run_session(name: &str, cols: &str, rows: &str, env: &str) -> Result<(), Stri
         epoch: 0,
         last_client_msg: None,
         last_connect: None,
+        started_at: now,
+        last_event_at: None,
         version: 0,
         dirty: true,
         dirty_since: now,
@@ -779,9 +918,11 @@ fn run_session(name: &str, cols: &str, rows: &str, env: &str) -> Result<(), Stri
             crate::dlog!("srv slow loop {}ms", took.as_millis());
         }
     }
-    let _ = std::fs::remove_file(&path);
+    if let Ok(p) = sock_path(&s.name) {
+        let _ = std::fs::remove_file(&p);
+    }
     // Files pasted into this session live only as long as it does.
-    let _ = std::fs::remove_dir_all(run_dir()?.join(format!("{name}.files")));
+    let _ = std::fs::remove_dir_all(run_dir()?.join(format!("{}.files", s.name)));
     Ok(())
 }
 
@@ -823,6 +964,9 @@ impl Session {
                     let _ = self.pty_in.send(replies);
                 }
                 let h = self.parser.callbacks();
+                if h.event_seq > before.1 {
+                    self.last_event_at = Some(now);
+                }
                 if (h.clip_seq, h.event_seq, &h.progress) != (before.0, before.1, &before.2) {
                     self.mark_dirty(now);
                 }
@@ -871,8 +1015,17 @@ impl Session {
                     "INFO" => {
                         let idle = self.last_client_msg.map_or("never".to_string(), |t| format!("{}s", t.elapsed().as_secs()));
                         let rtt = self.srtt_ms.map_or("-".to_string(), |r| format!("{r:.0}ms"));
-                        format!("OK {}x{} last-client {idle} rtt {rtt}", self.cols, self.rows)
+                        let used_s = format!("{}s", self.used_secs(now));
+                        let out_s = format!("{}s", now.duration_since(self.last_output).as_secs());
+                        let agent = self.agent_status(now);
+                        let h = self.parser.callbacks();
+                        let prog = parse_progress(&h.progress).map(|p| format!(" prog {p}%")).unwrap_or_default();
+                        let title: String = h.title.chars().filter(|c| !c.is_control()).collect();
+                        let title = if title.is_empty() { String::new() } else { format!(" | {title}") };
+                        format!("OK {}x{} last-client {idle} rtt {rtt} used {used_s} out {out_s} agent {agent}{prog}{title}", self.cols, self.rows)
                     }
+                    // Rename this session's socket and metadata directory.
+                    cmd if cmd.starts_with("RENAME ") => self.rename(cmd["RENAME ".len()..].trim(), now),
                     // Plain-text screen contents, hex-encoded (for tests).
                     "DUMP" => {
                         let rows: Vec<String> = self.parser.screen().rows(0, self.cols).collect();
@@ -892,6 +1045,62 @@ impl Session {
                 let _ = reply.send(r);
             }
         }
+    }
+
+    fn used_secs(&self, now: Instant) -> u64 {
+        let used = match (self.last_input_at, self.last_connect) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => self.started_at,
+        };
+        now.duration_since(used).as_secs()
+    }
+
+    fn waiting_since_input(&self) -> bool {
+        self.last_event_at.is_some_and(|e| self.last_input_at.is_none_or(|i| e > i))
+    }
+
+    fn agent_status(&self, now: Instant) -> &'static str {
+        if self.waiting_since_input() {
+            "waiting"
+        } else if !self.parser.callbacks().progress.is_empty() || now.duration_since(self.last_output) < Duration::from_secs(5) {
+            "working"
+        } else {
+            "idle"
+        }
+    }
+
+    fn rename(&mut self, new_name: &str, now: Instant) -> String {
+        if !valid_name(new_name) {
+            return "ERR bad name".to_string();
+        }
+        if new_name == self.name {
+            return format!("OK {new_name}");
+        }
+        if control(new_name, "STATE").is_ok_and(|r| r.starts_with("OK ")) {
+            return "ERR name taken".to_string();
+        }
+        let Ok(dir) = run_dir() else {
+            return "ERR run dir unavailable".to_string();
+        };
+        let old_sock = dir.join(format!("{}.sock", self.name));
+        let new_sock = dir.join(format!("{new_name}.sock"));
+        if let Err(e) = std::fs::rename(&old_sock, &new_sock) {
+            return format!("ERR {e}");
+        }
+        let old_files = dir.join(format!("{}.files", self.name));
+        let new_files = dir.join(format!("{new_name}.files"));
+        if old_files.exists() {
+            let _ = std::fs::rename(&old_files, &new_files);
+        }
+        let old_log = dir.join(format!("{}.log", self.name));
+        let new_log = dir.join(format!("{new_name}.log"));
+        if old_log.exists() {
+            let _ = std::fs::rename(&old_log, &new_log);
+        }
+        self.name = new_name.to_string();
+        self.mark_dirty(now);
+        format!("OK {new_name}")
     }
 
     fn mark_dirty(&mut self, now: Instant) {
@@ -1017,8 +1226,12 @@ impl Session {
             if off <= self.input_expected && end > self.input_expected {
                 let fresh = msg.input[(self.input_expected - off) as usize..].to_vec();
                 self.input_expected = end;
+                let was_waiting = self.waiting_since_input();
                 self.feed_input(&fresh, now);
                 self.last_input_at = Some(now);
+                if was_waiting {
+                    self.mark_dirty(now);
+                }
             }
             self.ack_pending = true;
         }
@@ -1118,7 +1331,14 @@ impl Session {
         // The viewer reads plain keys.
         let kbd = if self.viewer.is_some() { 0 } else { hooks.kbd_flags(self.parser.screen().alternate_screen()) };
         // The session name leads, so tabs stay apart when titles are cut.
-        let title = if hooks.title.is_empty() { self.name.clone() } else { format!("{} · {}", self.name, hooks.title) };
+        let base_title = if hooks.title.is_empty() { self.name.clone() } else { format!("{} · {}", self.name, hooks.title) };
+        let title = if self.waiting_since_input() {
+            format!("● {base_title}")
+        } else if let Some(pct) = parse_progress(&hooks.progress) {
+            format!("{pct}% {base_title}")
+        } else {
+            base_title
+        };
         Snap { screen, title, clip_seq: hooks.clip_seq, event_seq: hooks.event_seq, progress: hooks.progress.clone(), kbd }
     }
 

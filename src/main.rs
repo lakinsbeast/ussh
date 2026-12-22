@@ -4,6 +4,8 @@ mod crypto;
 mod diacritics;
 mod graphics;
 mod history;
+mod last;
+mod picker;
 mod proto;
 mod server;
 mod term;

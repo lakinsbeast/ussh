@@ -45,9 +45,9 @@ const USAGE: &str = "\
 usage: ussh [options] [user@]host
 
 options:
-  -s, --session NAME   attach this session (taking it over from another
-                       window) or create it
-  -n, --new            start a new session (the default)
+  -s, --session NAME   attach this session (or `last` for the most recent)
+  -n, --new            start a new session with a generated name
+  -i, --pick           pick a session interactively
   --ssh CMD            ssh command to use, e.g. --ssh=\"ssh -p 2222\"
   -l, --list           list sessions on host
   --kill               end the session on host
@@ -58,6 +58,7 @@ options:
 keys (Ctrl-^ is Ctrl-6 / Ctrl-Shift-6 on most keyboards):
   Ctrl-^ .             detach (the session keeps running)
   Ctrl-^ h             history viewer: scroll and / search
+  Ctrl-^ r             rename the current session
   Ctrl-^ ?             this help over the screen
   Ctrl-^ Ctrl-^        send a literal Ctrl-^
 ";
@@ -79,10 +80,8 @@ pub fn main(args: &[String]) -> i32 {
     let mut auto = true;
     let mut new = false;
     let mut ssh = std::env::var("USSH_SSH").unwrap_or_else(|_| "ssh".into());
-    let (mut list, mut kill) = (false, false);
+    let (mut list, mut kill, mut pick) = (false, false, false);
     let mut clean: Option<u64> = None;
-    // -n and -s are only contradictory when both were typed: a plain
-    // "ussh host" now means a new session, which sets neither.
     let (mut explicit_new, mut explicit_session) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -100,6 +99,9 @@ pub fn main(args: &[String]) -> i32 {
                 new = true;
                 explicit_new = true;
             }
+            "-i" | "--pick" => {
+                pick = true;
+            }
             "--ssh" => ssh = it.next().cloned().unwrap_or_default(),
             "-l" | "--list" => list = true,
             "--kill" => kill = true,
@@ -113,9 +115,16 @@ pub fn main(args: &[String]) -> i32 {
             s => host = Some(s.to_string()),
         }
     }
-    let Some(host) = host else {
-        eprint!("{USAGE}");
-        return 2;
+    let last_saved = crate::last::load();
+    let host = match host {
+        Some(h) => h,
+        None => match &last_saved {
+            Some((h, _)) if !list && !kill && clean.is_none() => h.clone(),
+            _ => {
+                eprint!("{USAGE}");
+                return 2;
+            }
+        },
     };
     if !valid_name(&session) {
         eprintln!("ussh: session name may only contain letters, digits, - and _");
@@ -130,11 +139,10 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("ussh: -n and -s don't go together");
         return 2;
     }
-    // Plain "ussh host" opens a fresh session (main, main-2, ...): sharing one
-    // screen by accident is worse than one extra session. -s NAME is how you
-    // come back to one that already runs.
-    if !explicit_session && !explicit_new {
-        new = true;
+    if explicit_session && session == "last" {
+        // `ussh -s last`: jump straight to the most recently used live session.
+        auto = true;
+        new = false;
     }
     let mut o = Opts { host, session, auto, new, ssh };
     if let Some(home) = std::env::var_os("HOME") {
@@ -158,6 +166,51 @@ pub fn main(args: &[String]) -> i32 {
         };
     }
 
+    // Show interactive session picker when stdin and stdout are TTYs and the
+    // user didn't explicitly pick -s or -n (or asked with -i/--pick).
+    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    if tty && (pick || (!explicit_session && !explicit_new)) {
+        match run_remote_capture(&o, "server list", false) {
+            Ok((_, text)) => {
+                let rows = crate::picker::parse_list(&text);
+                if !rows.is_empty() || pick {
+                    let prefer = last_saved.as_ref().filter(|(h, _)| h == &o.host).map(|(_, s)| s.as_str());
+                    match crate::picker::run(&o.host, &rows, prefer, |name| fetch_preview(&o, name)) {
+                        Ok(crate::picker::Choice::Attach(name)) => {
+                            o.session = name;
+                            o.auto = false;
+                            o.new = false;
+                        }
+                        Ok(crate::picker::Choice::New) => {
+                            o.new = true;
+                            o.auto = false;
+                        }
+                        Ok(crate::picker::Choice::Cancel) => return 0,
+                        Err(e) => {
+                            eprintln!("ussh: picker: {e}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    o.new = true;
+                }
+            }
+            Err(e) => {
+                if pick {
+                    eprintln!("ussh: {e}");
+                    return 1;
+                }
+                // Fall back to direct connect with a fresh session.
+                o.new = true;
+            }
+        }
+    } else if !explicit_session && !explicit_new {
+        // Non-TTY plain "ussh host" opens a fresh session with a generated name
+        // (e.g. amber-cedar): sharing one screen by accident is worse than one
+        // extra session. -s NAME is how you come back to one that already runs.
+        o.new = true;
+    }
+
     let (cols, rows) = term::size();
     crate::log_to(std::env::var_os("USSH_LOG").map(Into::into));
     let boot = match bootstrap(&o, cols, rows, false) {
@@ -172,6 +225,7 @@ pub fn main(args: &[String]) -> i32 {
     o.session = boot.session.clone();
     o.auto = false;
     o.new = false;
+    crate::last::save(&o.host, &o.session);
     let msg = match run(o, boot, picked) {
         Ok(m) => m,
         Err(e) => format!("error: {e}"),
@@ -282,23 +336,77 @@ fn install(o: &Opts, remote_platform: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_remote(o: &Opts, args: &str) -> Result<i32, String> {
+fn run_remote_capture(o: &Opts, args: &str, batch: bool) -> Result<(i32, String), String> {
     for _ in 0..2 {
-        let out = ssh_command(o, false)
+        let out = ssh_command(o, batch)
             .arg(&o.host)
             .arg(remote_cmd(args))
-            .stderr(Stdio::inherit())
+            .stderr(if batch { Stdio::null() } else { Stdio::inherit() })
             .output()
             .map_err(|e| format!("ssh: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
         if let Some(p) = text.lines().find_map(|l| l.strip_prefix("USSH_NEED_INSTALL ")) {
+            if batch {
+                return Err("ussh on the server changed; reconnect manually".into());
+            }
             install(o, p.trim())?;
             continue;
         }
-        print!("{text}");
-        return Ok(out.status.code().unwrap_or(1));
+        return Ok((out.status.code().unwrap_or(1), text));
     }
     Err("install did not take effect".into())
+}
+
+fn run_remote(o: &Opts, args: &str) -> Result<i32, String> {
+    let (code, text) = run_remote_capture(o, args, false)?;
+    print!("{text}");
+    Ok(code)
+}
+
+/// Last 8 non-empty screen lines for the picker preview (best effort).
+fn fetch_preview(o: &Opts, name: &str) -> Vec<String> {
+    if !valid_name(name) {
+        return Vec::new();
+    }
+    let Ok((0, text)) = run_remote_capture(o, &format!("server dump {name}"), true) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end().chars().filter(|c| !c.is_control()).collect::<String>())
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let keep = lines.len().saturating_sub(8);
+    lines.split_off(keep)
+}
+
+/// Compact summary of background sessions needing attention or actively working.
+fn bg_summary(o: &Opts, current: &str) -> Option<String> {
+    let (0, text) = run_remote_capture(o, "server list", true).ok()? else {
+        return None;
+    };
+    let rows = crate::picker::parse_list(&text);
+    let mut parts = Vec::new();
+    for r in rows {
+        if r.name == current {
+            continue;
+        }
+        let mut tags = Vec::new();
+        match r.agent.as_str() {
+            "waiting" => tags.push("● waiting".to_string()),
+            "working" => tags.push("◐ working".to_string()),
+            _ => {}
+        }
+        if let Some(p) = r.progress {
+            tags.push(format!("{p}%"));
+        }
+        if !tags.is_empty() {
+            parts.push(format!("{} {}", r.name, tags.join(" ")));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The server's answer to a reconnect when the session no longer exists.
@@ -463,6 +571,7 @@ enum Ev {
     ClipChecked(Option<crate::clipboard::Clip>),
     UploadProgress { done: u64, total: u64, file: usize, files: usize, name: String },
     Uploaded(Result<Vec<String>, String>),
+    Renamed(String, Result<String, String>),
 }
 
 struct Relay {
@@ -788,6 +897,8 @@ struct Client {
     upload_started: Instant,
     /// The key map is being shown over the screen.
     help: bool,
+    /// In-client rename prompt buffer (`Some` while typing a new session name).
+    rename_buf: Option<String>,
 }
 
 enum Exit {
@@ -895,6 +1006,7 @@ fn run(o: Opts, boot: Boot, picked: bool) -> Result<String, String> {
         paste_buf: None,
         upload_started: now,
         help: false,
+        rename_buf: None,
     };
     let ip = resolved.or(boot.server_ip);
     c.server = ip.map(|ip| SocketAddr::new(ip, boot.port));
@@ -944,7 +1056,21 @@ impl Client {
         let _ = self.out.flush();
         drop(raw);
         match exit {
-            Exit::Detach => format!("detached; `ussh -s {s} {h}` reattaches session {s}, or `ussh {h}` the last free one", s = self.o.session, h = self.o.host),
+            Exit::Detach => {
+                let mut msg = format!(
+                    "detached {s}; `ussh -s {s} {h}` reattaches, `ussh -s last {h}` latest",
+                    s = self.o.session,
+                    h = self.o.host
+                );
+                // Only query background status if the link was just alive, so
+                // detaching while offline never stalls on SSH.
+                if self.last_recv.elapsed() < Duration::from_secs(3) {
+                    if let Some(bg) = bg_summary(&self.o, &self.o.session) {
+                        msg.push_str(&format!(" | {bg}"));
+                    }
+                }
+                msg
+            }
             Exit::Ended => "session ended".into(),
             Exit::Superseded => "session was attached from another client".into(),
         }
@@ -1068,6 +1194,19 @@ impl Client {
                 }
             }
             Ev::Uploaded(r) => return self.uploaded(r, now),
+            Ev::Renamed(new_name, r) => match r {
+                Ok(reply) if !reply.trim().starts_with("ERR") => {
+                    self.o.session = new_name.clone();
+                    crate::last::save(&self.o.host, &new_name);
+                    self.status(&format!("ussh: renamed to {new_name}"), Duration::from_secs(3));
+                }
+                Ok(reply) => {
+                    self.status(&format!("ussh: rename failed: {}", reply.trim()), Duration::from_secs(4));
+                }
+                Err(e) => {
+                    self.status(&format!("ussh: rename failed: {e}"), Duration::from_secs(4));
+                }
+            },
             Ev::Reconnected(r) => {
                 self.reconnecting = false;
                 match r {
@@ -1244,6 +1383,73 @@ impl Client {
             self.redraw_local();
             return None;
         }
+        if self.rename_buf.is_some() {
+            let mut i = 0;
+            while i < data.len() {
+                let (b, len) = match self.own_key(&data[i..]) {
+                    Some((_, n, true)) => {
+                        i += n;
+                        continue;
+                    }
+                    Some((b, n, false)) => (b, n),
+                    None => (data[i], 1),
+                };
+                i += len;
+                match b {
+                    0x1b | 0x03 => {
+                        self.rename_buf = None;
+                        self.status_text = None;
+                        self.status_until = None;
+                        self.redraw_local();
+                        return None;
+                    }
+                    0x7f | 0x08 => {
+                        if let Some(buf) = &mut self.rename_buf {
+                            buf.pop();
+                            let prompt = format!("rename {} → {}_  (enter ok · esc cancel)", self.o.session, buf);
+                            self.status_text = Some(prompt);
+                            self.draw_status();
+                        }
+                    }
+                    b'\r' | b'\n' => {
+                        let new_name = self.rename_buf.take().unwrap_or_default();
+                        if !valid_name(&new_name) {
+                            self.status("ussh: invalid name (letters, digits, - and _, max 32)", Duration::from_secs(3));
+                            return None;
+                        }
+                        self.status(&format!("renaming {} → {new_name}…", self.o.session), Duration::from_secs(5));
+                        let o = self.o.clone();
+                        let tx = self.tx.clone();
+                        let target = new_name.clone();
+                        std::thread::spawn(move || {
+                            let res = run_remote_capture(&o, &format!("server rename {} {}", o.session, target), true)
+                                .and_then(|(code, out)| {
+                                    if code == 0 && !out.trim().starts_with("ERR") {
+                                        Ok(out)
+                                    } else {
+                                        let msg = out.trim();
+                                        Err(if msg.is_empty() { "name taken or unavailable".to_string() } else { msg.to_string() })
+                                    }
+                                });
+                            let _ = tx.send(Ev::Renamed(target, res));
+                        });
+                        return None;
+                    }
+                    b if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' => {
+                        if let Some(buf) = &mut self.rename_buf {
+                            if buf.len() < 32 {
+                                buf.push(b as char);
+                                let prompt = format!("rename {} → {}_  (enter ok · esc cancel)", self.o.session, buf);
+                                self.status_text = Some(prompt);
+                                self.draw_status();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
         let mut i = 0;
         while i < data.len() {
             let (b, len) = match self.own_key(&data[i..]) {
@@ -1302,6 +1508,13 @@ impl Client {
                         self.draw_help();
                     }
                     b'.' => return Some(Exit::Detach),
+                    b'r' => {
+                        self.rename_buf = Some(String::new());
+                        self.status_until = None;
+                        let prompt = format!("rename {} → _  (enter ok · esc cancel)", self.o.session);
+                        self.status_text = Some(prompt);
+                        self.draw_status();
+                    }
                     ESC_BYTE => self.input.extend_from_slice(&[ESC_BYTE, ESC_BYTE]),
                     b'h' | b'[' => self.input.extend_from_slice(&[ESC_BYTE, b'h']),
                     other => self.input.extend_from_slice(&[ESC_BYTE, ESC_BYTE, other]),
@@ -1601,9 +1814,10 @@ impl Client {
 
     /// The key map, drawn over the screen after every frame until a key comes.
     fn draw_help(&mut self) {
-        const LINES: [&str; 7] = [
+        const LINES: [&str; 8] = [
             "Ctrl-^ .  detach; the session keeps running",
             "Ctrl-^ h  history: arrows, PgUp/PgDn, g/G, / then n/N, q",
+            "Ctrl-^ r  rename this session",
             "Ctrl-^ ?  this help",
             "Ctrl-^ Ctrl-^  a literal Ctrl-^",
             "Ctrl-V    paste files or an image from the clipboard",
