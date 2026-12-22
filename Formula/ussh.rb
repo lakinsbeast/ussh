@@ -1,22 +1,22 @@
 class Ussh < Formula
   desc "Remote shell for AI coding agents — survives roam, keeps kitty graphics/keyboard"
   homepage "https://github.com/lakinsbeast/ussh"
-  version "0.1.0"
+  version "0.1.3"
   license "MIT"
 
   on_macos do
     url "https://github.com/lakinsbeast/ussh/releases/download/v#{version}/ussh-macos-brew.tar.gz"
-    sha256 "f2dc6ef4d23721e986be5faf9274ad70412647d5d7dba5759a935608e8ee9c24"
+    sha256 "bab563df348bad7cb9d0c9f00ecfc98a16e4a0dd067c1c176575e5a4fb414563"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/lakinsbeast/ussh/releases/download/v#{version}/ussh-linux-x86_64-brew.tar.gz"
-      sha256 "7584d556113e74062a3a86f82cf3cd4786cc56036b8a0b38e7af86376ae3a702"
+      sha256 "42a8d3a22b13c1aa976e2c769582104a332a35a45f148c26beda99621ef652a6"
     end
     on_arm do
       url "https://github.com/lakinsbeast/ussh/releases/download/v#{version}/ussh-linux-aarch64-brew.tar.gz"
-      sha256 "f76308e01e1212769e7f6b511cf8c88ac063be1d69c5233f81bc74a0e7446015"
+      sha256 "d2c8d9f2c9db267582e082778b0bbebc2fe97be5276fcd0c7d0228feb5bc4d54"
     end
   end
 
