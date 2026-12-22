@@ -1,6 +1,6 @@
 [package]
 name = "ussh"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Remote shell for AI coding agents — roam-safe UDP+SSH with kitty graphics/keyboard"
