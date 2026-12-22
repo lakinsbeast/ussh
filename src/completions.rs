@@ -122,8 +122,8 @@ _ussh_sessions() {
 }
 
 _ussh() {
-    _arguments -s \
-        '(-n --new -s --session)'{-s+,--session=}'[Attach session (or "last" for most recent)]:session:_ussh_sessions' \
+    _arguments \
+        '(-n --new -s --session)'{-s,--session}'[Attach session (or "last" for most recent)]:session:_ussh_sessions' \
         '(-s --session -n --new)'{-n,--new}'[Start a new session with a generated name]' \
         '(-i --pick)'{-i,--pick}'[Pick a session interactively]' \
         '(-l --list)'{-l,--list}'[List sessions on host]' \
@@ -194,16 +194,18 @@ end
 
 complete -c ussh -f
 
-complete -c ussh -s s -l session -r -x -a '(__ussh_sessions)' -d 'Attach session (or last)'
-complete -c ussh -s n -l new -d 'Start a new session with a generated name'
-complete -c ussh -s i -l pick -d 'Pick a session interactively'
-complete -c ussh -s l -l list -d 'List sessions on host'
+# Use -o (non-stackable single-dash) instead of -s because ussh does not
+# accept bundled flags like -hiln or glued -sname.
+complete -c ussh -o s -l session -r -x -a '(__ussh_sessions)' -d 'Attach session (or last)'
+complete -c ussh -o n -l new -d 'Start a new session with a generated name'
+complete -c ussh -o i -l pick -d 'Pick a session interactively'
+complete -c ussh -o l -l list -d 'List sessions on host'
 complete -c ussh -l kill -d 'End the session on host'
 complete -c ussh -l clean -d 'End sessions idle longer than DAYS (default 7)'
 complete -c ussh -l ssh -r -d 'SSH command to use'
 complete -c ussh -l completions -r -x -a 'bash zsh fish' -d 'Print shell completions'
-complete -c ussh -s h -l help -d 'Display help and exit'
-complete -c ussh -s V -l version -d 'Print version and exit'
+complete -c ussh -o h -l help -d 'Display help and exit'
+complete -c ussh -o V -l version -d 'Print version and exit'
 
 complete -c ussh -n 'not __ussh_host_from_cmd >/dev/null' -a '(__ussh_hosts)'
 "#;
