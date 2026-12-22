@@ -1,5 +1,6 @@
 mod client;
 mod clipboard;
+mod completions;
 mod crypto;
 mod diacritics;
 mod graphics;

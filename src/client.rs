@@ -53,6 +53,7 @@ options:
   --kill               end the session on host
   --clean[=DAYS]       end sessions idle longer than DAYS (default 7); this
                        also runs by itself once a day
+  --completions SHELL  print shell completions (bash, zsh, fish)
   -V, --version
 
 keys (Ctrl-^ is Ctrl-6 / Ctrl-Shift-6 on most keyboards):
@@ -89,6 +90,26 @@ pub fn main(args: &[String]) -> i32 {
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return 0;
+            }
+            "--completions" => {
+                let shell = it.next().map(String::as_str).unwrap_or("");
+                return match crate::completions::print(shell) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("ussh: {e}");
+                        2
+                    }
+                };
+            }
+            s if s.starts_with("--completions=") => {
+                let shell = &s["--completions=".len()..];
+                return match crate::completions::print(shell) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("ussh: {e}");
+                        2
+                    }
+                };
             }
             "-s" | "--session" => {
                 session = it.next().cloned().unwrap_or_default();
